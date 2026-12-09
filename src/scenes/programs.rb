@@ -9,9 +9,12 @@ require "tmpdir"
 
 class Scene_Programs
   PROGRAM_LANGUAGE_FILTER_KEY = "ProgramsLanguageFilter"
+  PROGRAM_LANGUAGE_NOTICE_KEY = "ProgramsLanguageNotices"
   PROGRAM_LANGUAGE_FILTER_KNOWN_OR_ENGLISH = "known_or_english"
   PROGRAM_LANGUAGE_FILTER_KNOWN = "known"
   PROGRAM_LANGUAGE_FILTER_ALL = "all"
+  AutomaticUpdateDownload = Struct.new(:session, :program, :installed_snapshot, :directory, :file, :token, :thread, :succeeded)
+  private_constant :AutomaticUpdateDownload
 
   def initialize(initial_action=nil, close_after_updates: false)
     @category=initial_action==:updates ? :updates : nil
@@ -25,6 +28,7 @@ class Scene_Programs
 
   def main
     refresh_programs
+    notice_missing_program_language if @category.nil?
     build_view(announce_header: true)
     loop do
       loop_update
@@ -56,24 +60,15 @@ class Scene_Programs
     $scene=Scene_Main.new if $scene==self
   end
 
-  def category_labels(hidden_count=hidden_language_programs.size)
+  def category_labels
     {
       updates: p_("Programs", "Available updates"),
       installed: p_("Programs", "Installed programs"),
       featured: p_("Programs", "Featured programs"),
       popular: p_("Programs", "Most installed programs"),
       recent: p_("Programs", "Recently updated programs"),
-      hidden_languages: p_("Programs", "Programs hidden by the language filter (%{count})")%{count: hidden_count},
       authors: p_("Programs", "Programs by author")
     }
-  end
-
-  def root_category_labels
-    hidden_count=hidden_language_programs.size
-    labels=category_labels(hidden_count)
-    labels.delete(:updates) if available_updates.empty?
-    labels.delete(:hidden_languages) if hidden_count==0
-    labels
   end
 
   def program_list?
@@ -103,12 +98,9 @@ class Scene_Programs
   end
 
   def build_view(announce_header: false)
-    if @category==:hidden_languages && hidden_language_programs.empty?
-      @category=nil
-      @author=nil
-    end
-    labels=@category==nil ? root_category_labels : category_labels
+    labels=category_labels
     if @category==nil
+      labels.delete(:updates) if available_updates.empty?
       @items=labels.keys
       options=labels.values
       header=p_("Programs", "Program centre")
@@ -129,8 +121,6 @@ class Scene_Programs
       p_("Programs", "The program catalogue is unavailable.")
     elsif @category==:updates
       p_("Programs", "No updates available.")
-    elsif @category==:hidden_languages
-      p_("Programs", "No programs are hidden by the language filter.")
     else
       p_("Programs", "No programs available.")
     end
@@ -139,7 +129,8 @@ class Scene_Programs
         [p_("Programs", "Name"), p_("Programs", "Description"), p_("Programs", "Installed version"),
           p_("Programs", "Latest version"), p_("Programs", "Active installations"), p_("Programs", "Author"),
           p_("Programs", "Status")],
-        @items.map{|program|program_row(program)}, index: index, header: header, empty_label: empty, quiet: true
+        @items.map{|program|program_row(program)}, index: index, column: position[:column].to_i,
+        header: header, empty_label: empty, quiet: true
       )
       @items.each_with_index do |program, row|
         installed=installed_program_for(program)
@@ -149,7 +140,6 @@ class Scene_Programs
           @sel.set_row_status(row, "listbox_itemnew", p_("Programs", "Update available")+":", p_("Programs", "Update available"))
         end
       end
-      @sel.column=position[:column].to_i
     else
       @sel=ListBox.new(options, index: index, header: header, empty_label: empty, quiet: true)
     end
@@ -174,16 +164,8 @@ class Scene_Programs
   end
 
   def visible_server_programs
-    filter_server_programs(compatible_server_programs)
-  end
-
-  def compatible_server_programs
-    @programs.select{|program|remote_program_platform_compatible?(program) || installed_program_for(program)!=nil}
-  end
-
-  def hidden_language_programs
-    compatible=compatible_server_programs
-    compatible-filter_server_programs(compatible)
+    compatible=@programs.select{|program|remote_program_platform_compatible?(program) || installed_program_for(program)!=nil}
+    filter_server_programs(compatible)
   end
 
   def category_programs
@@ -192,8 +174,6 @@ class Scene_Programs
       @installed
     when :updates
       available_updates.map(&:first)
-    when :hidden_languages
-      hidden_language_programs
     when :featured
       visible_server_programs.select(&:recommended)
     when :authors
@@ -558,11 +538,33 @@ class Scene_Programs
      def filter_server_programs(programs)
        mode=server_program_language_filter
        return Array(programs) if mode==PROGRAM_LANGUAGE_FILTER_ALL
-       known=Session.languages.to_s.split(",").filter_map{|language|normalize_server_program_language(language)}.uniq
+       known=known_program_languages
        known.push("en") if mode==PROGRAM_LANGUAGE_FILTER_KNOWN_OR_ENGLISH && !known.include?("en")
        Array(programs).select do |program|
          installed_program_for(program)!=nil || !(server_program_languages(program)&known).empty?
        end
+     end
+
+     def known_program_languages
+       Session.languages.to_s.split(",").filter_map { |language| normalize_server_program_language(language) }.uniq
+     end
+
+     def notice_missing_program_language
+       return unless @catalogue_available && Session.logged?
+
+       language = normalize_server_program_language(Configuration.language)
+       mode = server_program_language_filter
+       return if language.nil? || mode == PROGRAM_LANGUAGE_FILTER_ALL
+       return if language == "en" && mode == PROGRAM_LANGUAGE_FILTER_KNOWN_OR_ENGLISH
+       return if known_program_languages.include?(language)
+
+       account = Session.name.to_s.downcase
+       notices = LocalConfig[PROGRAM_LANGUAGE_NOTICE_KEY, {}, type: :hash]
+       languages = Array(notices[account])
+       return if languages.include?(language)
+
+       LocalConfig[PROGRAM_LANGUAGE_NOTICE_KEY] = notices.merge(account => languages + [language])
+       alert(p_("Programs", "The language you use in Elten is not listed among the languages you know. The Program centre may hide programs in this language. You can review your languages in Account settings."))
      end
 
      def server_program_languages(program)
@@ -594,43 +596,165 @@ class Scene_Programs
        end
      end
 
-     def self.start_login_update_check
-       @login_update_task&.cancel
-       @login_update_task = nil
-       return unless load_configuration_boolean("Updates", "AutoUpdatePrograms", false)
-
-       @login_update_session = [Session.name, Session.token]
-       @login_update_task = EltenAPI::Tasks.start do |token|
-         EltenLink::Apps.list(EltenLink::Client.new, cancellation_token: token)
+     def self.request_automatic_update_check(session = [Session.name, Session.token])
+       return unless Session.logged? && session == [Session.name, Session.token]
+       if @automatic_update_session != session
+         cancel_automatic_update_check
+         @automatic_update_session = session
        end
-     rescue EltenAPI::Tasks::Busy => error
-       Log.warning("Cannot start program update check: #{error.message}")
-     end
-
-     def self.finish_login_update_check
-       return unless @login_update_task
-       unless Session.logged? && @login_update_session == [Session.name, Session.token]
-         @login_update_task.cancel
-         @login_update_task = nil
+       unless automatic_updates_enabled?(session)
+         cancel_automatic_update_check
          return
        end
-       outcome = @login_update_task.take
-       return unless outcome
-       @login_update_task = nil
-       if outcome.error
-         Log.warning("Automatic program update check failed: #{outcome.error.message}")
-         return
-       end
-       return unless load_configuration_boolean("Updates", "AutoUpdatePrograms", false)
-
-       new.install_login_updates(outcome.value)
+       downloading = @automatic_update_download && !@automatic_update_download.token.cancelled?
+       @automatic_update_requested = true unless @automatic_update_task || downloading || !Array(@automatic_update_programs).empty?
      end
 
-     def install_login_updates(programs)
+     def self.cancel_automatic_update_check
+       @automatic_update_task&.cancel
+       @automatic_update_task = nil
+       @automatic_update_snapshots = nil
+       @automatic_update_download&.token&.cancel
+       @automatic_update_programs = []
+       @automatic_update_requested = false
+     end
+
+     def self.stop_automatic_updates
+       cancel_automatic_update_check
+       download = @automatic_update_download
+       if download
+         thread = download.thread
+         if thread && !thread.join(1)
+           thread.kill
+           thread.join
+         end
+         cleanup_automatic_update_download
+       end
+       @automatic_update_session = nil
+     end
+
+     def self.automatic_updates_enabled?(session)
+       Session.logged? && session == [Session.name, Session.token] &&
+         load_configuration_boolean("Updates", "AutoUpdatePrograms", false)
+     end
+
+     def self.automatic_updates_ready?(session)
+       automatic_updates_enabled?(session) && Thread.current == $mainthread && $currentthread == $mainthread &&
+         !$scene.is_a?(Scene_Programs) && ([$scene] + Array($scenes)).none? { |scene| scene.is_a?(Program) || Programs.runtime_for(scene) != nil } &&
+         Programs.current_runtime == nil &&
+         !modal_interaction_active? && !call_window_active? && !scene_restart_requested?
+     end
+
+     def self.finish_automatic_update_check
+       return if @automatic_update_processing
+       @automatic_update_processing = true
+       begin
+         cancel_automatic_update_check unless automatic_updates_enabled?(@automatic_update_session)
+         if (download = @automatic_update_download)
+           return if download.thread.alive?
+           current = !download.token.cancelled? && automatic_updates_enabled?(download.session)
+           return if current && !automatic_updates_ready?(download.session)
+           begin
+             new.install_automatic_update(download) if current
+           ensure
+             cleanup_automatic_update_download
+           end
+           return
+         end
+         return unless automatic_updates_ready?(@automatic_update_session)
+         if @automatic_update_task
+           outcome = @automatic_update_task.take
+           return unless outcome
+           @automatic_update_task = nil
+           snapshots = @automatic_update_snapshots
+           @automatic_update_snapshots = nil
+           if outcome.error
+             Log.warning("Automatic program update check failed: #{outcome.error.message}")
+             return
+           end
+           @automatic_update_programs = new.automatic_program_updates(outcome.value, snapshots)
+         elsif !Array(@automatic_update_programs).empty?
+           program, snapshot = @automatic_update_programs.shift
+           start_automatic_update_download(program, snapshot) if new.automatic_update_snapshot(program) == snapshot
+         elsif @automatic_update_requested
+           @automatic_update_requested = false
+           @automatic_update_snapshots = new.automatic_program_snapshots
+           @automatic_update_task = EltenAPI::Tasks.start do |token|
+             EltenLink::Apps.list(EltenLink::Client.new, cancellation_token: token)
+           end
+         end
+       rescue EltenAPI::Tasks::Busy => error
+         Log.warning("Cannot start program update check: #{error.message}")
+       ensure
+         @automatic_update_processing = false
+       end
+     end
+
+     def self.start_automatic_update_download(program, installed_snapshot)
+       token = EltenAPI::Tasks::CancellationToken.new
+       directory = Dir.mktmpdir(["elten-program-", ""], Dirs.temp)
+       download = AutomaticUpdateDownload.new(@automatic_update_session, program, installed_snapshot, directory, nil, token)
+       @automatic_update_download = download
+       download.file = EltenPath.join(directory, Programs.remote_package_filename(program))
+       download.thread = EltenLink::Client.new.e_download_file(EltenLink::Apps.package_url(program), download.file,
+         cancellation_token: token) do |result, _data|
+         download.succeeded = true if result.is_a?(Integer)
+       end
+     rescue StandardError => error
+       Log.warning("Automatic program download failed: #{error.class}: #{error.message}")
+       cleanup_automatic_update_download
+     end
+
+     def self.cleanup_automatic_update_download
+       download = @automatic_update_download
+       return if download == nil || download.thread&.alive?
+       begin
+         FileUtils.remove_entry(download.directory) if File.directory?(download.directory)
+       rescue StandardError => error
+         Log.warning("Automatic program package cleanup failed: #{error.class}: #{error.message}")
+       ensure
+         @automatic_update_download = nil
+       end
+     end
+
+     def automatic_program_snapshots
+       Programs.local_entries.each_with_object({}) do |installed, snapshots|
+         next if installed.installation_source != "server" || program_uuid(installed) == ""
+         snapshots[program_uuid(installed)] = automatic_program_snapshot(installed)
+       end
+     end
+
+     def automatic_program_snapshot(installed)
+       [normalize_build_id(installed.build_id), installed.version.to_s, installed.installation_source, installed.realpath.to_s]
+     end
+
+     def automatic_program_updates(programs, snapshots)
        @programs = programs
        @installed = Programs.local_entries
-       updates = available_updates.select { |installed, _remote| installed.installation_source == "server" }
-       install_updates(updates) unless updates.empty?
+       available_updates.filter_map do |installed, remote|
+         snapshot = snapshots[program_uuid(installed)]
+         [remote, snapshot] if snapshot && automatic_program_snapshot(installed) == snapshot
+       end
+     end
+
+     def automatic_update_snapshot(program)
+       @installed = Programs.local_entries
+       installed = installed_program_for(program)
+       return unless installed != nil && installed.installation_source == "server" && update_available?(installed, program)
+       automatic_program_snapshot(installed)
+     end
+
+     def install_automatic_update(download)
+       return unless automatic_update_snapshot(download.program) == download.installed_snapshot
+       unless download.succeeded && File.file?(download.file)
+         Log.warning("Automatic program download failed for #{download.program.name}")
+         return
+       end
+       Programs.install_package(download.file, preferred_program: download.program, installation_source: "server")
+       setlocale(Configuration.language)
+       Log.info("Automatically updated program #{download.program.name}")
+     rescue StandardError, ScriptError => error
+       Log.warning("Automatic program installation failed: #{error.class}: #{error.message}")
      end
 
      def check_updates
