@@ -1050,9 +1050,12 @@ sel.focus
 
   def start_conference_recording(separate:)
     dialog_open
+    default_directory = EltenPath.join(Dirs.user, "Music")
+    default_directory = Dirs.user unless File.directory?(default_directory)
+    destination = FilesTree.new(p_("Conference", "Destination"), path: default_directory,
+      hide_files: true, remember_directory_as: "ConferenceRecording")
     name = Time.now.strftime("Conference_%Y%m%d%H%M")
     name += ".ogg" unless separate
-    destination = conference_recording_folder_tree
     name_label = separate ? p_("Conference", "Directory name") : p_("Conference", "File name")
     filename = EditBox.new(name_label, type: 0, text: name, quiet: true)
     save_button = Button.new(_("Save"))
@@ -1071,7 +1074,7 @@ sel.focus
       path += ".ogg" if !separate && File.extname(path).downcase != ".ogg"
       started = separate ? Conference.begin_fullsave(path) : Conference.begin_save(path)
       if started
-        LocalConfig["ConferenceRecordingFolder"] = File.expand_path(folder)
+        destination.remember_directory(folder)
         alert(p_("Conference", "Saving started"))
         form.resume
       else
@@ -1083,24 +1086,6 @@ sel.focus
     dialog_close
   end
 
-  def conference_recording_folder_tree
-    folder = LocalConfig["ConferenceRecordingFolder", type: :string]
-    header = p_("Conference", "Destination")
-    unless File.directory?(folder) && File.readable?(folder)
-      music = EltenPath.join(Dirs.user, "Music")
-      return FilesTree.new(header, path: File.directory?(music) ? music : Dirs.user, hide_files: true, quiet: true)
-    end
-
-    parent = EltenPath.dirname(folder)
-    if parent == folder || !File.directory?(parent) || !File.readable?(parent)
-      return FilesTree.new(header, path: folder, hide_files: true, quiet: true)
-    end
-
-    tree = FilesTree.new(header, path: parent, hide_files: true, quiet: true)
-    tree.path = parent
-    tree.file = EltenPath.basename(folder)
-    tree
-  end
 def generate_pushtotalkkeyslabel
   kb=[]
   ks=Conference.pushtotalk_keys
